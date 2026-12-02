@@ -3,6 +3,12 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 # Check winget
 winget source update
 winget list --accept-source-agreements
+winget install ffmpeg
+winget install python
+python --version
+Write-Host "Winget installed ffmpeg and python"
+Write-Host "DO NOT FORGET TO INSTALL MITMPROXY"
+
 
 
 # Enable AutoAdminLogon
