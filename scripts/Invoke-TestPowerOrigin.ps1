@@ -60,8 +60,8 @@ if (-not (Test-Path -LiteralPath $mitmLogDir)) {
 
 # wpr keeps in-progress traces here. Stop-NetworkStackTrace.ps1 deletes this directory.
 $networkStackTempDir = Join-Path $env:TEMP 'MicrosoftStoreAppMgr\network-stacks'
-$startNetworkStackTrace = Join-Path $scriptDir 'Start-NetworkStackTrace.ps1'
-$stopNetworkStackTrace = Join-Path $scriptDir 'Stop-NetworkStackTrace.ps1'
+$startNetworkStackTrace = Join-Path $parentDir 'helpers\Start-NetworkStackTrace.ps1'
+$stopNetworkStackTrace = Join-Path $parentDir 'helpers\Stop-NetworkStackTrace.ps1'
 
 # -- Logging --
 $logDir = Join-Path $parentDir 'results\logs\terminal'

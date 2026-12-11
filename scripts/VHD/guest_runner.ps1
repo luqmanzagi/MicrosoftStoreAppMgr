@@ -53,13 +53,12 @@ function Warn($msg) {
 }
 
 $helpersDir = Join-Path $repoRoot 'helpers'
-$scriptsDir = Join-Path $repoRoot 'scripts'
 . (Join-Path $helpersDir 'Mitmproxy.ps1')
 . (Join-Path $helpersDir 'Map-AppName.ps1')
 
 $networkStackTempDir = Join-Path $env:TEMP 'MicrosoftStoreAppMgr\network-stacks'
-$startNetworkStackTrace = Join-Path $scriptsDir 'Start-NetworkStackTraceLite.ps1'
-$stopNetworkStackTrace = Join-Path $scriptsDir 'Stop-NetworkStackTrace.ps1'
+$startNetworkStackTrace = Join-Path $helpersDir 'Start-NetworkStackTraceLite.ps1'
+$stopNetworkStackTrace = Join-Path $helpersDir 'Stop-NetworkStackTrace.ps1'
 
 function Start-NetworkStackCapture {
     param(
