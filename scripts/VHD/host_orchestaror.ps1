@@ -31,6 +31,10 @@ while ($index -lt $apps.Count -and [string]::IsNullOrWhiteSpace([string]$apps[$i
     $index++
 }
 
+if (-not (Test-Path $labDir)) {
+    New-Item -ItemType Directory -Path $labDir | Out-Null
+}
+
 if ($index -ge $apps.Count) {
     $index | Set-Content $indexFile
     Remove-Item "$labDir\current_app.txt" -Force -ErrorAction SilentlyContinue
