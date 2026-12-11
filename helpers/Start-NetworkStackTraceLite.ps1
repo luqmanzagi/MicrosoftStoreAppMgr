@@ -161,13 +161,13 @@ $profileXml = @'
 $utf8 = New-Object System.Text.UTF8Encoding $false
 [System.IO.File]::WriteAllText($profilePath, $profileXml.Trim(), $utf8)
 
-$startArgs = @('-start')
+$startArgs = @()
 switch ($Mode) {
-    'Network'  { $startArgs += "$profilePath!NetworkCallerStacks.Verbose" }
-    'Registry' { $startArgs += "$profilePath!RegistryTrace.Verbose" }
+    'Network'  { $startArgs += @('-start', "$profilePath!NetworkCallerStacks.Verbose") }
+    'Registry' { $startArgs += @('-start', "$profilePath!RegistryTrace.Verbose") }
     'Combined' {
-        $startArgs += "$profilePath!NetworkCallerStacks.Verbose"
-        $startArgs += "$profilePath!RegistryTrace.Verbose"
+        $startArgs += @('-start', "$profilePath!NetworkCallerStacks.Verbose")
+        $startArgs += @('-start', "$profilePath!RegistryTrace.Verbose")
     }
 }
 $startArgs += @('-filemode', '-recordtempto', $OutputDirectory)
