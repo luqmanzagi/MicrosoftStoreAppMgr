@@ -1,3 +1,5 @@
+python (Join-Path $PSScriptRoot '4-5-BasicStat.py')
+
 #Register Guest Runner
 $action = New-ScheduledTaskAction `
 -Execute "powershell.exe" `
