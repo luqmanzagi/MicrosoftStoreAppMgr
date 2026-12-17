@@ -2,9 +2,10 @@
 """
 Collect basic system information for Windows machines.
 Includes: username, system name, machine ID, Windows version, laptop brand/series,
-MAC address, private IP, public IP, geolocation (latitude/longitude), and hardware
+MAC address, private IP, public IP, geolocation (latitude/longitude), hardware
 identifiers (BIOS, CPUID, motherboard, disk/display/network/PnP device names,
-fans, CPU cache, voltage probes, and temperature sensors).
+fans, CPU cache, voltage probes, and temperature sensors), and the registry
+device identifiers compared when looking for leaked values.
 """
 
 import json
@@ -831,6 +832,116 @@ foreach ($leaf in 0, 1, -2147483648, -2147483646, -2147483645, -2147483644, 1073
     return []
 
 
+def get_registry_identifiers() -> Dict:
+    """Read the registry values used as device identifiers.
+
+    machine_guid is Cryptography\\MachineGuid. The top-level machine_id can
+    be a WMI UUID instead, so the registry value is stored separately.
+    sqm_machine_id is the Windows Device ID.
+    """
+    script = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+
+function RegValue($path, $name) {
+    $item = Get-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return $null }
+    # The comma keeps byte arrays and multi-strings from being unrolled.
+    return ,$item.$name
+}
+
+function RegText($path, $name) {
+    $value = RegValue $path $name
+    if ($null -eq $value -or $value -is [Array]) { return $null }
+    $text = ([string]$value).Trim()
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    return $text
+}
+
+$digital = RegValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'DigitalProductId'
+$digitalHex = $null
+$digitalBase64 = $null
+if ($digital -is [Array] -and $digital.Length -gt 0 -and ($digital -is [byte[]] -or $digital[0] -is [byte])) {
+    $digitalBytes = [byte[]]$digital
+    $digitalHex = ($digitalBytes | ForEach-Object { '{0:x2}' -f $_ }) -join ''
+    $digitalBase64 = [Convert]::ToBase64String($digitalBytes)
+}
+
+$install = RegValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'InstallDate'
+$installInt = $null
+$installIso = $null
+if ($install -ne $null) {
+    $installInt = [int64]$install
+    $installIso = [DateTimeOffset]::FromUnixTimeSeconds($installInt).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ')
+}
+
+$bios = RegValue 'HKLM:\HARDWARE\DESCRIPTION\System' 'SystemBiosVersion'
+$biosList = $null
+if ($bios -is [Array]) {
+    $biosList = @($bios | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
+} elseif ($bios -is [string] -and -not [string]::IsNullOrWhiteSpace($bios)) {
+    $biosList = @($bios.Trim())
+}
+
+$sqmUser = RegText 'HKLM:\SOFTWARE\Microsoft\SQMClient' 'SQMUser'
+if (-not $sqmUser) { $sqmUser = RegText 'HKLM:\SOFTWARE\Microsoft\SQMClient\Windows' 'SQMUser' }
+if (-not $sqmUser) { $sqmUser = RegText 'HKCU:\Software\Microsoft\SQMClient' 'SQMUser' }
+
+[pscustomobject]@{
+    machine_guid = RegText 'HKLM:\SOFTWARE\Microsoft\Cryptography' 'MachineGuid'
+    sqm_machine_id = RegText 'HKLM:\SOFTWARE\Microsoft\SQMClient' 'MachineId'
+    sqm_user_machine_id = RegText 'HKCU:\Software\Microsoft\SQMClient' 'MachineId'
+    advertising_id = RegText 'HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo' 'AdvertisingId'
+    product_id = RegText 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'ProductId'
+    install_date = $installInt
+    install_date_iso = $installIso
+    digital_product_id_hex = $digitalHex
+    digital_product_id_base64 = $digitalBase64
+    system_bios_version = $biosList
+    sus_client_id = RegText 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate' 'SusClientId'
+    sqm_user = $sqmUser
+} | ConvertTo-Json -Compress
+"""
+    raw = _run_powershell(script, timeout=20)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(_json_text(raw))
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+
+    bios = [
+        part.strip()
+        for part in _as_list(data.get("system_bios_version"))
+        if isinstance(part, str) and part.strip()
+    ]
+    data["system_bios_version"] = bios or None
+    install_date = data.get("install_date")
+    if isinstance(install_date, bool) or not isinstance(install_date, (int, float)):
+        data["install_date"] = None
+    else:
+        data["install_date"] = int(install_date)
+    for key in (
+        "machine_guid",
+        "sqm_machine_id",
+        "sqm_user_machine_id",
+        "advertising_id",
+        "product_id",
+        "install_date_iso",
+        "digital_product_id_hex",
+        "digital_product_id_base64",
+        "sus_client_id",
+        "sqm_user",
+    ):
+        value = data.get(key)
+        if isinstance(value, str):
+            data[key] = value.strip() or None
+        elif value is None:
+            data[key] = None
+    return data
+
+
 def get_basic_stats() -> Dict:
     """Collect all basic system information."""
     print("Collecting system information...")
@@ -865,6 +976,7 @@ def get_basic_stats() -> Dict:
     # print(f"  ISP: {location['isp']}")
 
     hardware = get_hardware_fingerprint()
+    registry_identifiers = get_registry_identifiers()
     
     return {
         "username": username,
@@ -883,6 +995,7 @@ def get_basic_stats() -> Dict:
         "zip": location["zip"],
         "isp": location["isp"],
         "hardware": hardware,
+        "registry_identifiers": registry_identifiers,
     }
 
 
