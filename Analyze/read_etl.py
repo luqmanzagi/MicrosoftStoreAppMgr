@@ -1,4 +1,4 @@
-"""Read a network-stack ETL into processes, modules, and TCP connections."""
+"""Read a network-stack and registry ETL into processes, modules, TCP/UDP connections, and registry events."""
 
 import datetime
 import html
@@ -6,7 +6,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 from collections import defaultdict
 
 FILETIME_EPOCH = datetime.datetime(1601, 1, 1, tzinfo=datetime.timezone.utc)
@@ -19,6 +18,23 @@ EVENTID_RE = re.compile(r"<EventID>(\d+)</EventID>")
 OPCODE_RE = re.compile(r"<Opcode>([^<]*)</Opcode>")
 EXEC_PID_RE = re.compile(r'ProcessID="(\d+)"')
 
+# Microsoft-Windows-Kernel-Registry Event IDs
+REG_OP_MAP = {
+    1: "create_key",
+    2: "open_key",
+    3: "delete_key",
+    4: "query_key",
+    5: "set_value",
+    6: "delete_value",
+    7: "query_value",
+    8: "enumerate_key",
+    9: "enumerate_value_key",
+    10: "query_multiple_value",
+    11: "set_information_key",
+    12: "flush_key",
+    13: "close_key",
+}
+
 
 def filetime_to_datetime(value):
     return FILETIME_EPOCH + datetime.timedelta(microseconds=int(value) / 10)
@@ -29,6 +45,11 @@ def parse_num(value):
     if not value:
         return None
     return int(value, 16) if value.lower().startswith("0x") else int(value)
+
+
+def norm_ptr(value):
+    num = parse_num(value)
+    return hex(num) if num else None
 
 
 def split_addr(value):
@@ -62,39 +83,60 @@ def _fields(chunk):
     return {key: html.unescape(value.strip()) for key, value in DATA_RE.findall(chunk)}
 
 
+def _join_reg_path(base_path, relative_name):
+    rel = (relative_name or "").strip("\\")
+    if not base_path:
+        return rel
+    if not rel:
+        return base_path
+    return f"{base_path.rstrip(chr(92))}\\{rel}"
+
+
 def _convert_etl(etl_path, xml_path):
     print("Converting ETL with tracerpt...", file=sys.stderr, flush=True)
-    completed = subprocess.run(
-        ["tracerpt", "-l", etl_path, "-o", xml_path, "-of", "XML", "-y"],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        completed = subprocess.run(
+            ["tracerpt", "-l", etl_path, "-o", xml_path, "-of", "XML", "-y"],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        if exc.filename != "tracerpt":
+            raise
+        raise RuntimeError(
+            "'tracerpt' is a Windows utility and is not available in this "
+            "environment. Convert the ETL on Windows with "
+            "'tracerpt input.etl -o output.xml -of XML -y', then pass "
+            "the resulting XML file to read_etl()."
+        ) from exc
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip()
         raise RuntimeError(f"tracerpt failed ({completed.returncode}): {detail}")
 
 
 def read_etl(etl_path):
-    """Convert etl_path and return start, end, processes, images, connections."""
-    xml_handle = tempfile.NamedTemporaryFile(
-        prefix="network-stack-", suffix=".xml", delete=False
-    )
-    xml_path = xml_handle.name
-    xml_handle.close()
-    try:
-        _convert_etl(etl_path, xml_path)
-        return _parse_xml(xml_path)
-    finally:
-        try:
-            os.remove(xml_path)
-        except OSError:
-            pass
+    """Read an ETL or tracerpt-exported XML file.
+
+    An .etl is converted with tracerpt and the XML is kept beside it,
+    with the same name and a .xml suffix. A later call on that XML skips
+    tracerpt.
+    """
+    etl_path = os.fspath(etl_path)
+    if os.path.splitext(etl_path)[1].lower() == ".xml":
+        return _parse_xml(etl_path)
+
+    xml_path = os.path.splitext(etl_path)[0] + ".xml"
+    _convert_etl(etl_path, xml_path)
+    print(f"Wrote {xml_path}", file=sys.stderr, flush=True)
+    return _parse_xml(xml_path)
 
 
 def _parse_xml(xml_path):
     processes = []
     images = defaultdict(list)
     connections = []
+    registry_events = []
+    key_handles = {}  # KeyObject hex ptr -> resolved full registry path
     pending = {}
     etl_start = None
     etl_end = None
@@ -114,7 +156,11 @@ def _parse_xml(xml_path):
             buf = []
             seen += 1
             if seen % 100000 == 0:
-                print(f"  {seen} events, {len(connections)} connections", file=sys.stderr, flush=True)
+                print(
+                    f"  {seen} events, {len(connections)} connections, {len(registry_events)} registry ops",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
             if etl_start is None and "StartTime" in chunk and "BufferSize" in chunk:
                 fields = _fields(chunk)
@@ -132,7 +178,8 @@ def _parse_xml(xml_path):
             is_image = "ImageBase" in chunk and "ImageSize" in chunk and "FileName" in chunk
             is_tcp = "Microsoft-Windows-TCPIP" in chunk and "RemoteAddress" in chunk
             is_udp = "Microsoft-Windows-Winsock-AFD" in chunk and 'Name="Address"' in chunk
-            if not (is_user_stack or is_process or is_image or is_tcp or is_udp):
+            is_reg = "Microsoft-Windows-Kernel-Registry" in chunk
+            if not (is_user_stack or is_process or is_image or is_tcp or is_udp or is_reg):
                 continue
 
             stamp = _stamp(chunk)
@@ -198,9 +245,60 @@ def _parse_xml(xml_path):
 
             event_match = EVENTID_RE.search(chunk)
             event_id = int(event_match.group(1)) if event_match else None
-            field_pid = parse_num(fields.get("Pid") or fields.get("ProcessId") or "0") or 0
             exec_match = EXEC_PID_RE.search(chunk)
             exec_pid = int(exec_match.group(1)) if exec_match else 0
+
+            if is_reg:
+                op_name = REG_OP_MAP.get(event_id)
+                if not op_name:
+                    continue
+
+                key_obj = norm_ptr(fields.get("KeyObject"))
+                base_obj = norm_ptr(fields.get("BaseObject"))
+                rel_name = fields.get("RelativeName") or ""
+
+                # Track KeyObject handle -> full path lifecycle
+                if event_id in (1, 2):  # CreateKey / OpenKey
+                    base_path = key_handles.get(base_obj, "") if base_obj else ""
+                    full_path = _join_reg_path(base_path, rel_name)
+                    if key_obj and full_path:
+                        key_handles[key_obj] = full_path
+                elif event_id == 13:  # CloseKey
+                    if key_obj:
+                        key_handles.pop(key_obj, None)
+                    continue
+
+                # Only emit privacy-relevant mutations and value reads (skip noisy open/close/enum)
+                if event_id not in (1, 3, 5, 6, 7):
+                    continue
+
+                resolved_path = key_handles.get(key_obj) or _join_reg_path(
+                    key_handles.get(base_obj, ""), rel_name
+                )
+                inline_stack = [int(item, 16) for item in ADDR_RE.findall(chunk)]
+
+                reg_record = {
+                    "eid": event_id,
+                    "op": op_name,
+                    "pid": exec_pid,
+                    "key": resolved_path,
+                    "value": fields.get("ValueName") or "",
+                    "type": parse_num(fields.get("Type")),
+                    "data": fields.get("CapturedData") or "",
+                    "status": parse_num(fields.get("Status")),
+                    "t": stamp,
+                }
+                if inline_stack:
+                    reg_record["ustack"] = inline_stack
+                    reg_record["ustack_pid"] = exec_pid
+
+                registry_events.append(reg_record)
+                match = MATCH_RE.search(chunk)
+                if match and int(match.group(1), 16) != 0:
+                    pending[match.group(1)] = reg_record
+                continue
+
+            field_pid = parse_num(fields.get("Pid") or fields.get("ProcessId") or "0") or 0
             if is_udp:
                 # Enter and exit are both logged. The entry stack is the caller.
                 if (fields.get("EnterExit") or "").strip() == "1":
@@ -258,7 +356,8 @@ def _parse_xml(xml_path):
                 pending[match.group(1)] = record
 
     print(
-        f"Parsed {seen} events, {len(processes)} process records, {len(connections)} connection rows",
+        f"Parsed {seen} events, {len(processes)} process records, "
+        f"{len(connections)} connection rows, {len(registry_events)} registry rows",
         file=sys.stderr,
         flush=True,
     )
@@ -268,4 +367,5 @@ def _parse_xml(xml_path):
         "processes": processes,
         "images": images,
         "connections": connections,
+        "registry": registry_events,
     }
