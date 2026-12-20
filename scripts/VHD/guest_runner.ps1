@@ -8,8 +8,10 @@ $netdumpDir = Join-Path $repoRoot 'results\netdump'
 $etlDir = Join-Path $repoRoot 'results\logs\etl'
 $mitmLogDir = Join-Path $repoRoot 'results\logs\mitmdump'
 $logDir = Join-Path $repoRoot 'results\logs\terminal'
+$screenRecLogDir = Join-Path $repoRoot 'results\logs\screenrec'
 $mapCsvPath = Join-Path $repoRoot 'results\store_app_mappings.csv'
-foreach ($dir in @($recDir, $netdumpDir, $etlDir, $mitmLogDir, $logDir)) {
+$backgroundCsvPath = Join-Path $repoRoot 'results\background_app_mapping.csv'
+foreach ($dir in @($recDir, $netdumpDir, $etlDir, $mitmLogDir, $logDir, $screenRecLogDir)) {
     if (-not (Test-Path -LiteralPath $dir)) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
@@ -114,6 +116,29 @@ function Stop-NetworkStackCapture {
     }
 }
 
+function Test-ScreenRecorderAlive {
+    $pidFile = Join-Path $env:TEMP 'screenrec_ffmpeg.pid'
+    if (-not (Test-Path -LiteralPath $pidFile)) { return $false }
+    $recPid = 0
+    if (-not [int]::TryParse(((Get-Content -LiteralPath $pidFile -Raw).Trim()), [ref]$recPid)) {
+        return $false
+    }
+    return [bool](Get-Process -Id $recPid -ErrorAction SilentlyContinue)
+}
+
+function Copy-ScreenRecLog {
+    param([string]$Stem)
+    $src = Join-Path $env:TEMP "screenrec_logs\$Stem.log"
+    if (Test-Path -LiteralPath $src) {
+        Copy-Item -LiteralPath $src -Destination (Join-Path $screenRecLogDir "$Stem.log") -Force
+    }
+}
+
+function Reset-ScreenRecorder {
+    python (Join-Path $helpersDir 'end_rec.py')
+    Copy-ScreenRecLog -Stem $stem
+}
+
 $label = if ($pkgName) { "$pkgName [$pkgID]" } else { $pkgID }
 $stem = ($label -replace '[^a-zA-Z0-9]', '_')
 $recOutPath = Join-Path $recDir "$stem.mp4"
@@ -128,7 +153,26 @@ $script:MitmStopped = $false
 $script:NetworkStackStarted = $false
 $script:NetworkStackEtl = $null
 
-python (Join-Path $helpersDir 'rec.py') --grab gdigrab --cursor --out $recOutPath
+Write-Log "  Waiting 5s for the desktop to become capturable"
+Start-Sleep -Seconds 5
+
+$recStarted = $false
+for ($attempt = 1; $attempt -le 5; $attempt++) {
+    python (Join-Path $helpersDir 'rec.py') --grab gdigrab --cursor --out $recOutPath
+    Start-Sleep -Seconds 2
+    if (Test-ScreenRecorderAlive) {
+        Write-Log "  Screen recording is running (attempt $attempt)"
+        $recStarted = $true
+        break
+    }
+    Warn "Screen recording exited immediately (attempt $attempt)"
+    Reset-ScreenRecorder
+    if ($attempt -lt 5) { Start-Sleep -Seconds 5 }
+}
+if (-not $recStarted) {
+    Warn "Screen recording failed after 5 attempts; continuing without video"
+}
+
 if (Start-MitmCapture -Stem $stem -NetdumpDir $netdumpDir -LogDir $mitmLogDir -IgnoreHosts $MitmIgnoreHostsStore) {
     $stackTemp = Join-Path $networkStackTempDir $stem
     Start-NetworkStackCapture -TempDirectory $stackTemp -EtlFile $etlFile
@@ -164,6 +208,10 @@ if ($preInstall) {
         }
         $mapRow | Export-Csv -Path $mapCsvPath -Append -NoTypeInformation
         Write-Log "  Mapping row saved to $mapCsvPath"
+        Write-BackgroundAppMappings -MappedApp $mappedApp -Session $pkgName -CsvPath $backgroundCsvPath
+        if (@($mappedApp.BackgroundApps | Where-Object { $_ }).Count -gt 0) {
+            Write-Log "  Background mapping rows saved to $backgroundCsvPath"
+        }
     } catch {
         Warn "Package mapping failed: $($_.Exception.Message)"
     }
@@ -178,6 +226,7 @@ Start-Sleep -Seconds 30
 Stop-NetworkStackCapture
 Stop-MitmCapture
 python (Join-Path $helpersDir 'end_rec.py')
+Copy-ScreenRecLog -Stem $stem
 
 Write-Log "=== Completed ==="
 Stop-Transcript
