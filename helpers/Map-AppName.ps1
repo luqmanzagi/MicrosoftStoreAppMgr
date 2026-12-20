@@ -2,6 +2,8 @@
 # Dot-source this file. It only defines functions.
 # Get-PreInstallSnapshot, Get-SnapshotDiff, and Get-InstalledAppData map a
 # newly installed Store app to its local name, packaging type, and process names.
+# When several apps appear in the same snapshot, the StoreName match is kept
+# for store_app_mappings.csv and the rest go to background_app_mapping.csv.
 # Packaging types: MSIX, DesktopBridge, PWA, Win32, Squirrel, Portable.
 
 function Get-Win32Apps {
@@ -235,94 +237,52 @@ function Get-SnapshotDiff {
     }
 
     [PSCustomObject]@{
-        Appx      = (Select-PreferredAppx $newAppx $PreferredName)
-        Win32     = (Select-PreferredWin32 $newWin32 $PreferredName)
-        Portable  = $(if ($newPortable.Count -gt 0) { $newPortable[0] } else { $null })
+        PreferredName    = $PreferredName
+        AppxPackages     = @($newAppx)
+        Win32Apps        = @($newWin32)
+        PortableFolders  = @($newPortable)
+        Appx             = (Select-PreferredAppx $newAppx $PreferredName)
+        Win32            = (Select-PreferredWin32 $newWin32 $PreferredName)
+        Portable         = $(if ($newPortable.Count -gt 0) { $newPortable[0] } else { $null })
     }
 }
 
-function Get-InstalledAppData {
-    <#
-    .SYNOPSIS
-        Reads the installed name, package id, packaging type, and process names from a snapshot diff.
-    #>
-    param(
-        [Parameter(Mandatory = $true)]
-        $Diff
-    )
+function Get-AppxInstalledAppData {
+    param($NewAppx)
 
-    $NewAppx      = $Diff.Appx
-    $NewWin32     = $Diff.Win32
-    $NewPortable  = $Diff.Portable
+    $PackageId    = $NewAppx.PackageFullName
+    $ManifestPath = Join-Path $NewAppx.InstallLocation "AppxManifest.xml"
+    $ManifestRaw  = Get-Content -Path $ManifestPath -Raw
+    [xml]$Manifest = $ManifestRaw
 
-    $AppType        = "FAILED_OR_NOT_DETECTED"
-    $InstalledName  = ""
-    $PackageId      = ""
-    $PrimaryProcess = ""
-    $AllProcesses   = @()
+    $InstalledName = $Manifest.Package.Properties.DisplayName
+    $AppNodes      = @($Manifest.Package.Applications.Application)
+    $ManifestExes  = @($AppNodes | ForEach-Object {
+        [System.IO.Path]::GetFileName($_.Executable)
+    } | Where-Object { $_ } | Select-Object -Unique)
 
-    if ($NewAppx) {
-        $PackageId    = $NewAppx.PackageFullName
-        $ManifestPath = Join-Path $NewAppx.InstallLocation "AppxManifest.xml"
-        $ManifestRaw  = Get-Content -Path $ManifestPath -Raw
-        [xml]$Manifest = $ManifestRaw
+    $IsPwa = ($ManifestExes -contains "pwahelper.exe") -or
+             ($ManifestExes -contains "msedge_proxy.exe") -or
+             ($ManifestRaw -match 'StartPage="https?://')
 
-        $InstalledName = $Manifest.Package.Properties.DisplayName
-        $AppNodes      = @($Manifest.Package.Applications.Application)
-        $ManifestExes  = @($AppNodes | ForEach-Object {
-            [System.IO.Path]::GetFileName($_.Executable)
-        } | Where-Object { $_ } | Select-Object -Unique)
+    $IsDesktopBridge = ($ManifestRaw -match 'EntryPoint="Windows\.FullTrustApplication"') -or
+                       (Test-Path (Join-Path $NewAppx.InstallLocation "VFS"))
 
-        # Sub-classify MSIX into PWA, DesktopBridge (FullTrustApplication), or Pure MSIX
-        $IsPwa = ($ManifestExes -contains "pwahelper.exe") -or
-                 ($ManifestExes -contains "msedge_proxy.exe") -or
-                 ($ManifestRaw -match 'StartPage="https?://')
-
-        $IsDesktopBridge = ($ManifestRaw -match 'EntryPoint="Windows\.FullTrustApplication"') -or
-                           (Test-Path (Join-Path $NewAppx.InstallLocation "VFS"))
-
-        if ($IsPwa) {
-            $AppType        = "PWA"
-            $PrimaryProcess = if ($ManifestExes) { $ManifestExes[0] } else { "pwahelper.exe" }
-            # Include Edge WebView2/Browser runtimes because PWA network traffic leaves via those processes
-            $AllProcesses   = @($ManifestExes + @("msedgewebview2.exe", "msedge.exe") | Select-Object -Unique)
-        }
-        elseif ($IsDesktopBridge) {
-            $AppType        = "DesktopBridge"
-            $PrimaryProcess = $ManifestExes | Select-Object -First 1
-
-            # Scan the entire InstallLocation (including VFS) for bundled helper/worker .exe files
-            $FolderExes   = Get-FilteredExecutables -SearchDir $NewAppx.InstallLocation | ForEach-Object { $_.Name }
-            $AllProcesses = @($ManifestExes + $FolderExes | Select-Object -Unique)
-        }
-        else {
-            $AppType        = "MSIX"
-            $PrimaryProcess = $ManifestExes | Select-Object -First 1
-            $AllProcesses   = $ManifestExes
-        }
+    if ($IsPwa) {
+        $AppType        = "PWA"
+        $PrimaryProcess = if ($ManifestExes) { $ManifestExes[0] } else { "pwahelper.exe" }
+        $AllProcesses   = @($ManifestExes + @("msedgewebview2.exe", "msedge.exe") | Select-Object -Unique)
     }
-    elseif ($NewWin32) {
-        $IsSquirrel    = ($NewWin32.UninstallString -match "Update\.exe") -or ($NewWin32.PSPath -match "HKEY_CURRENT_USER")
-        $AppType       = if ($IsSquirrel) { "Squirrel" } else { "Win32" }
-        $InstalledName = $NewWin32.DisplayName
-        $PackageId     = $NewWin32.PSChildName
-
-        $Resolved = Resolve-Win32Executables -Win32App $NewWin32
-        if ($Resolved.PrimaryExePath) {
-            $PrimaryProcess = [System.IO.Path]::GetFileName($Resolved.PrimaryExePath)
-            $AllProcesses   = $Resolved.AllExeNames
-        }
+    elseif ($IsDesktopBridge) {
+        $AppType        = "DesktopBridge"
+        $PrimaryProcess = $ManifestExes | Select-Object -First 1
+        $FolderExes     = Get-FilteredExecutables -SearchDir $NewAppx.InstallLocation | ForEach-Object { $_.Name }
+        $AllProcesses   = @($ManifestExes + $FolderExes | Select-Object -Unique)
     }
-    elseif ($NewPortable) {
-        $AppType       = "Portable"
-        $PackageId     = Split-Path $NewPortable -Leaf
-        $InstalledName = ($PackageId -split '_')[0]
-
-        $PortableExes = Get-FilteredExecutables -SearchDir $NewPortable
-        if ($PortableExes) {
-            $PrimaryProcess = $PortableExes[0].Name
-            $AllProcesses   = @($PortableExes | ForEach-Object { $_.Name } | Select-Object -Unique)
-        }
+    else {
+        $AppType        = "MSIX"
+        $PrimaryProcess = $ManifestExes | Select-Object -First 1
+        $AllProcesses   = $ManifestExes
     }
 
     if (-not $PrimaryProcess) { $PrimaryProcess = "" }
@@ -333,5 +293,186 @@ function Get-InstalledAppData {
         PackageId      = $PackageId
         PrimaryProcess = $PrimaryProcess
         AllProcesses   = @($AllProcesses | Where-Object { $_ })
+        SourceName     = [string]$NewAppx.Name
+    }
+}
+
+function Get-Win32InstalledAppData {
+    param($NewWin32)
+
+    $IsSquirrel    = ($NewWin32.UninstallString -match "Update\.exe") -or ($NewWin32.PSPath -match "HKEY_CURRENT_USER")
+    $AppType       = if ($IsSquirrel) { "Squirrel" } else { "Win32" }
+    $InstalledName = $NewWin32.DisplayName
+    $PackageId     = $NewWin32.PSChildName
+    $PrimaryProcess = ""
+    $AllProcesses   = @()
+
+    $Resolved = Resolve-Win32Executables -Win32App $NewWin32
+    if ($Resolved.PrimaryExePath) {
+        $PrimaryProcess = [System.IO.Path]::GetFileName($Resolved.PrimaryExePath)
+        $AllProcesses   = $Resolved.AllExeNames
+    }
+
+    [PSCustomObject]@{
+        AppType        = $AppType
+        InstalledName  = $InstalledName
+        PackageId      = $PackageId
+        PrimaryProcess = $PrimaryProcess
+        AllProcesses   = @($AllProcesses | Where-Object { $_ })
+        SourceName     = [string]$InstalledName
+    }
+}
+
+function Get-PortableInstalledAppData {
+    param([string]$NewPortable)
+
+    $PackageId     = Split-Path $NewPortable -Leaf
+    $InstalledName = ($PackageId -split '_')[0]
+    $PrimaryProcess = ""
+    $AllProcesses   = @()
+
+    $PortableExes = Get-FilteredExecutables -SearchDir $NewPortable
+    if ($PortableExes) {
+        $PrimaryProcess = $PortableExes[0].Name
+        $AllProcesses   = @($PortableExes | ForEach-Object { $_.Name } | Select-Object -Unique)
+    }
+
+    [PSCustomObject]@{
+        AppType        = "Portable"
+        InstalledName  = $InstalledName
+        PackageId      = $PackageId
+        PrimaryProcess = $PrimaryProcess
+        AllProcesses   = @($AllProcesses | Where-Object { $_ })
+        SourceName     = [string]$InstalledName
+    }
+}
+
+function Get-MappedAppScore($Mapped, [string]$PreferredName) {
+    $best = 0
+    foreach ($candidate in @(
+        $Mapped.InstalledName,
+        $Mapped.SourceName,
+        $Mapped.PackageId,
+        $Mapped.PrimaryProcess,
+        ([string]$Mapped.PrimaryProcess -replace '\.exe$', '')
+    )) {
+        $score = Get-NameMatchScore $candidate $PreferredName
+        if ($score -gt $best) { $best = $score }
+    }
+    return $best
+}
+
+function Test-SameMappedProduct($Left, $Right) {
+    foreach ($leftName in @($Left.InstalledName, $Left.SourceName, $Left.PackageId)) {
+        foreach ($rightName in @($Right.InstalledName, $Right.SourceName, $Right.PackageId)) {
+            if ((Get-NameMatchScore $leftName $rightName) -ge 60) { return $true }
+        }
+    }
+    return $false
+}
+
+function Select-StoreMappedApp {
+    param(
+        $Candidates,
+        [string]$PreferredName
+    )
+
+    $list = @($Candidates | Where-Object { $_ })
+    $empty = [PSCustomObject]@{
+        AppType         = "FAILED_OR_NOT_DETECTED"
+        InstalledName   = ""
+        PackageId       = ""
+        PrimaryProcess  = ""
+        AllProcesses    = @()
+        BackgroundApps  = @()
+    }
+    if ($list.Count -eq 0) { return $empty }
+
+    foreach ($item in $list) {
+        $item | Add-Member -NotePropertyName MatchScore -NotePropertyValue (Get-MappedAppScore $item $PreferredName) -Force
+    }
+
+    $similar = @($list | Where-Object { $_.MatchScore -gt 0 } | Sort-Object MatchScore -Descending)
+    if ($similar.Count -gt 0) {
+        $winner = $similar[0]
+    }
+    elseif ($list.Count -eq 1) {
+        $winner = $list[0]
+    }
+    else {
+        $empty.BackgroundApps = @($list)
+        return $empty
+    }
+
+    $winner | Add-Member -NotePropertyName BackgroundApps -NotePropertyValue @(
+        $list | Where-Object { -not [object]::ReferenceEquals($_, $winner) }
+    ) -Force
+    return $winner
+}
+
+function Get-InstalledAppData {
+    <#
+    .SYNOPSIS
+        Reads the installed name, package id, packaging type, and process names from a snapshot diff.
+        When several apps appeared, the StoreName match is returned and the others are BackgroundApps.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        $Diff
+    )
+
+    $preferredName = [string]$Diff.PreferredName
+    $appxPackages = @($Diff.AppxPackages | Where-Object { $_ })
+    $win32Apps = @($Diff.Win32Apps | Where-Object { $_ })
+    $portableFolders = @($Diff.PortableFolders | Where-Object { $_ })
+
+    if ($appxPackages.Count -eq 0 -and $Diff.Appx) { $appxPackages = @($Diff.Appx) }
+    if ($win32Apps.Count -eq 0 -and $Diff.Win32) { $win32Apps = @($Diff.Win32) }
+    if ($portableFolders.Count -eq 0 -and $Diff.Portable) { $portableFolders = @($Diff.Portable) }
+
+    $mappedAppx = @()
+    foreach ($pkg in $appxPackages) {
+        $mappedAppx += Get-AppxInstalledAppData -NewAppx $pkg
+    }
+
+    $candidates = @($mappedAppx)
+    foreach ($app in $win32Apps) {
+        $mappedWin32 = Get-Win32InstalledAppData -NewWin32 $app
+        $duplicate = $false
+        foreach ($appxMapped in $mappedAppx) {
+            if (Test-SameMappedProduct $mappedWin32 $appxMapped) { $duplicate = $true; break }
+        }
+        if (-not $duplicate) { $candidates += $mappedWin32 }
+    }
+    foreach ($folder in $portableFolders) {
+        $mappedPortable = Get-PortableInstalledAppData -NewPortable $folder
+        $duplicate = $false
+        foreach ($existing in $candidates) {
+            if (Test-SameMappedProduct $mappedPortable $existing) { $duplicate = $true; break }
+        }
+        if (-not $duplicate) { $candidates += $mappedPortable }
+    }
+
+    return (Select-StoreMappedApp -Candidates $candidates -PreferredName $preferredName)
+}
+
+function Write-BackgroundAppMappings {
+    param(
+        $MappedApp,
+        [string]$Session,
+        [string]$CsvPath
+    )
+
+    if (-not $MappedApp -or -not $CsvPath) { return }
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    foreach ($app in @($MappedApp.BackgroundApps | Where-Object { $_ })) {
+        [PSCustomObject]@{
+            Timestamp      = $timestamp
+            Session        = $Session
+            InstalledName  = $app.InstalledName
+            PrimaryProcess = $app.PrimaryProcess
+            AllProcesses   = (@($app.AllProcesses) | Where-Object { $_ }) -join ';'
+            PackageId      = $app.PackageId
+        } | Export-Csv -Path $CsvPath -Append -NoTypeInformation
     }
 }

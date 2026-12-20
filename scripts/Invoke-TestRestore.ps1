@@ -48,6 +48,7 @@ $script:MarkerKey = 'HKLM:\SOFTWARE\MicrosoftStoreAppMgr'
 $script:MarkerName = 'RestorePending'
 $mapAppNameScript = Join-Path $parentDir 'helpers\Map-AppName.ps1'
 $mapCsvPath = Join-Path $parentDir 'results\store_app_mappings.csv'
+$backgroundCsvPath = Join-Path $parentDir 'results\background_app_mapping.csv'
 
 if (-not (Test-Path $jsonPath)) {
     Write-Error "JSON file not found: $jsonPath"
@@ -1008,6 +1009,10 @@ try {
                     }
                     $mapRow | Export-Csv -Path $mapCsvPath -Append -NoTypeInformation
                     Write-Log "  Mapping row saved to $mapCsvPath"
+                    Write-BackgroundAppMappings -MappedApp $mappedApp -Session $app.Name -CsvPath $backgroundCsvPath
+                    if (@($mappedApp.BackgroundApps | Where-Object { $_ }).Count -gt 0) {
+                        Write-Log "  Background mapping rows saved to $backgroundCsvPath"
+                    }
                 } catch {
                     Warn "Package mapping failed: $($_.Exception.Message)"
                 }

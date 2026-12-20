@@ -21,6 +21,7 @@ $jsonPath          = Join-Path $parentDir 'results\apps_test.json'
 $uninstallScript   = Join-Path $scriptDir 'Remove-SingleApplication.new.ps1'
 $mapAppNameScript  = Join-Path $parentDir 'helpers\Map-AppName.ps1'
 $mapCsvPath        = Join-Path $parentDir 'results\store_app_mappings.csv'
+$backgroundCsvPath = Join-Path $parentDir 'results\background_app_mapping.csv'
 
 # Validate required files
 if (-not (Test-Path $jsonPath)) {
@@ -838,6 +839,10 @@ for ($i = 0; $i -lt $apps.Count; $i++) {
             }
             $mapRow | Export-Csv -Path $mapCsvPath -Append -NoTypeInformation
             Write-Log "  Mapping row saved to $mapCsvPath"
+            Write-BackgroundAppMappings -MappedApp $mappedApp -Session $app.Name -CsvPath $backgroundCsvPath
+            if (@($mappedApp.BackgroundApps | Where-Object { $_ }).Count -gt 0) {
+                Write-Log "  Background mapping rows saved to $backgroundCsvPath"
+            }
         } catch {
             Warn "Package mapping failed: $($_.Exception.Message)"
         }
