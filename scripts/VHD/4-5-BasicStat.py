@@ -887,6 +887,8 @@ if (-not $sqmUser) { $sqmUser = RegText 'HKLM:\SOFTWARE\Microsoft\SQMClient\Wind
 if (-not $sqmUser) { $sqmUser = RegText 'HKCU:\Software\Microsoft\SQMClient' 'SQMUser' }
 
 [pscustomobject]@{
+    registered_owner = RegText 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'RegisteredOwner'
+    registered_organization = RegText 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'RegisteredOrganization'
     machine_guid = RegText 'HKLM:\SOFTWARE\Microsoft\Cryptography' 'MachineGuid'
     sqm_machine_id = RegText 'HKLM:\SOFTWARE\Microsoft\SQMClient' 'MachineId'
     sqm_user_machine_id = RegText 'HKCU:\Software\Microsoft\SQMClient' 'MachineId'

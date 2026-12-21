@@ -7,11 +7,12 @@ $recDir = Join-Path $repoRoot 'results\screen_records'
 $netdumpDir = Join-Path $repoRoot 'results\netdump'
 $etlDir = Join-Path $repoRoot 'results\logs\etl'
 $mitmLogDir = Join-Path $repoRoot 'results\logs\mitmdump'
+$pmlDir = Join-Path $repoRoot 'results\logs\pml'
 $logDir = Join-Path $repoRoot 'results\logs\terminal'
 $screenRecLogDir = Join-Path $repoRoot 'results\logs\screenrec'
 $mapCsvPath = Join-Path $repoRoot 'results\store_app_mappings.csv'
 $backgroundCsvPath = Join-Path $repoRoot 'results\background_app_mapping.csv'
-foreach ($dir in @($recDir, $netdumpDir, $etlDir, $mitmLogDir, $logDir, $screenRecLogDir)) {
+foreach ($dir in @($recDir, $netdumpDir, $etlDir, $mitmLogDir, $pmlDir, $logDir, $screenRecLogDir)) {
     if (-not (Test-Path -LiteralPath $dir)) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
@@ -61,6 +62,7 @@ $helpersDir = Join-Path $repoRoot 'helpers'
 $networkStackTempDir = Join-Path $env:TEMP 'MicrosoftStoreAppMgr\network-stacks'
 $startNetworkStackTrace = Join-Path $helpersDir 'Start-NetworkStackTraceLite.ps1'
 $stopNetworkStackTrace = Join-Path $helpersDir 'Stop-NetworkStackTrace.ps1'
+$procmonExe = Join-Path $helpersDir 'procmonc64.exe'
 
 function Start-NetworkStackCapture {
     param(
@@ -116,6 +118,118 @@ function Stop-NetworkStackCapture {
     }
 }
 
+function Start-ProcmonCapture {
+    param(
+        [Parameter(Mandatory=$true)][string]$OutputFile
+    )
+
+    $script:ProcmonStarted = $false
+    $script:ProcmonSessionId = $null
+    $script:ProcmonOutput = $OutputFile
+
+    if (-not (Test-Path -LiteralPath $procmonExe)) {
+        Warn "procmonc64.exe not found: $procmonExe"
+        return
+    }
+
+    $outDir = Split-Path -Parent $OutputFile
+    if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
+        New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+    }
+    if (Test-Path -LiteralPath $OutputFile) {
+        Remove-Item -LiteralPath $OutputFile -Force
+    }
+
+    $procmonArgs = @(
+        'session', 'start',
+        '--output', $OutputFile,
+        '--accept-eula',
+        '--drop-filtered',
+        '--yes',
+        '--duration', '3600',
+        # Default Procmon categories include process and file-system. That
+        # combination makes mitmproxy's windows-redirector.exe exit at once.
+        '--categories', 'registry',
+        # ==================================================
+        # 1. Core registry identifiers (get_registry_identifiers)
+        # ==================================================
+        '--include', 'path', 'contains', 'MachineGuid',
+        '--include', 'path', 'contains', 'ProductId',
+        '--include', 'path', 'contains', 'DigitalProductId',
+        '--include', 'path', 'contains', 'SusClientId',
+        '--include', 'path', 'contains', 'InstallDate',
+        '--include', 'path', 'contains', 'SQMClient',
+        '--include', 'path', 'contains', 'SQMUser',
+        '--include', 'path', 'contains', 'AdvertisingInfo',
+        '--include', 'path', 'contains', 'AdvertisingId',
+
+        # ==================================================
+        # 2. BIOS & CPU registry identifiers (get_hardware_fingerprint)
+        # ==================================================
+        '--include', 'path', 'contains', 'SystemBiosVersion',
+        '--include', 'path', 'contains', 'BIOSVendor',
+        '--include', 'path', 'contains', 'BIOSVersion',
+        '--include', 'path', 'contains', 'BIOSReleaseDate',
+        '--include', 'path', 'contains', 'SystemManufacturer',
+        '--include', 'path', 'contains', 'SystemProductName',
+        '--include', 'path', 'contains', 'BaseBoardManufacturer',
+        '--include', 'path', 'contains', 'BaseBoardProduct',
+        '--include', 'path', 'contains', 'ProcessorNameString',
+        '--include', 'path', 'contains', 'VendorIdentifier',
+        '--include', 'path', 'contains', 'RegisteredOwner',
+        '--include', 'path', 'contains', 'RegisteredOrganization'
+    )
+
+    try {
+        $raw = & $procmonExe @procmonArgs
+        if ($LASTEXITCODE -ne 0) {
+            Warn "Procmon session start failed with exit code $LASTEXITCODE"
+            if ($raw) { Warn "Procmon: $(($raw | Out-String).Trim())" }
+            return
+        }
+        $started = (($raw | Out-String).Trim()) | ConvertFrom-Json
+        $sessionId = [string]$started.meta.session_id
+        if (-not $started.ok -or -not $sessionId) {
+            Warn "Procmon session start did not return a session ID"
+            return
+        }
+        $script:ProcmonSessionId = $sessionId
+        $script:ProcmonStarted = $true
+        Write-Log "  Procmon session $sessionId recording; will write $OutputFile"
+    } catch {
+        $script:ProcmonStarted = $false
+        $script:ProcmonSessionId = $null
+        Warn "Procmon failed to start: $($_.Exception.Message)"
+    }
+}
+
+function Stop-ProcmonCapture {
+    if (-not $script:ProcmonStarted) { return }
+    $script:ProcmonStarted = $false
+    $sessionId = $script:ProcmonSessionId
+    $script:ProcmonSessionId = $null
+    $pmlFile = $script:ProcmonOutput
+    $script:ProcmonOutput = $null
+
+    if (-not $sessionId) { return }
+
+    try {
+        $raw = & $procmonExe session stop --session $sessionId
+        if ($LASTEXITCODE -ne 0) {
+            Warn "Procmon session stop failed with exit code $LASTEXITCODE"
+            if ($raw) { Warn "Procmon: $(($raw | Out-String).Trim())" }
+        }
+        if ($pmlFile -and (Test-Path -LiteralPath $pmlFile)) {
+            $pmlSize = (Get-Item -LiteralPath $pmlFile).Length
+            Write-Log "  Procmon stopped; output saved to $pmlFile (size: $pmlSize bytes)"
+        } elseif ($pmlFile) {
+            Warn "Procmon output file not found at $pmlFile"
+        }
+    } catch {
+        Warn "Procmon failed to stop: $($_.Exception.Message)"
+    }
+}
+
 function Test-ScreenRecorderAlive {
     $pidFile = Join-Path $env:TEMP 'screenrec_ffmpeg.pid'
     if (-not (Test-Path -LiteralPath $pidFile)) { return $false }
@@ -143,6 +257,7 @@ $label = if ($pkgName) { "$pkgName [$pkgID]" } else { $pkgID }
 $stem = ($label -replace '[^a-zA-Z0-9]', '_')
 $recOutPath = Join-Path $recDir "$stem.mp4"
 $etlFile = Join-Path $etlDir "$stem.etl"
+$pmlFile = Join-Path $pmlDir "$stem.pml"
 
 Write-Log "=== guest_runner started: $(Get-Date) ==="
 Write-Log $label
@@ -152,6 +267,9 @@ $script:MitmDumpFile = $null
 $script:MitmStopped = $false
 $script:NetworkStackStarted = $false
 $script:NetworkStackEtl = $null
+$script:ProcmonStarted = $false
+$script:ProcmonSessionId = $null
+$script:ProcmonOutput = $null
 
 Write-Log "  Waiting 5s for the desktop to become capturable"
 Start-Sleep -Seconds 5
@@ -173,10 +291,13 @@ if (-not $recStarted) {
     Warn "Screen recording failed after 5 attempts; continuing without video"
 }
 
+# Start mitmdump before Procmon. The local redirector has to attach WinDivert
+# before Procmon's capture driver is loaded.
 if (Start-MitmCapture -Stem $stem -NetdumpDir $netdumpDir -LogDir $mitmLogDir -IgnoreHosts $MitmIgnoreHostsStore) {
     $stackTemp = Join-Path $networkStackTempDir $stem
     Start-NetworkStackCapture -TempDirectory $stackTemp -EtlFile $etlFile
 }
+Start-ProcmonCapture -OutputFile $pmlFile
 
 $beforeShortcuts = Get-ChildItem -Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\*.lnk", "$env:AppData\Microsoft\Windows\Start Menu\Programs\*.lnk" -Recurse -ErrorAction SilentlyContinue
 $preInstall = $null
@@ -225,6 +346,7 @@ Start-Sleep -Seconds 30
 
 Stop-NetworkStackCapture
 Stop-MitmCapture
+Stop-ProcmonCapture
 python (Join-Path $helpersDir 'end_rec.py')
 Copy-ScreenRecLog -Stem $stem
 
