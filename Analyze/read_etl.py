@@ -83,6 +83,16 @@ def _fields(chunk):
     return {key: html.unescape(value.strip()) for key, value in DATA_RE.findall(chunk)}
 
 
+def _named_opcode(chunk):
+    """RenderingInfo opcode name. The System header stores a number instead."""
+    named = ""
+    for item in OPCODE_RE.findall(chunk):
+        text = item.strip()
+        if text and not text.isdigit():
+            named = text
+    return named
+
+
 def _join_reg_path(base_path, relative_name):
     rel = (relative_name or "").strip("\\")
     if not base_path:
@@ -280,6 +290,7 @@ def _parse_xml(xml_path):
                 reg_record = {
                     "eid": event_id,
                     "op": op_name,
+                    "opcode": _named_opcode(chunk) or opcode,
                     "pid": exec_pid,
                     "key": resolved_path,
                     "value": fields.get("ValueName") or "",

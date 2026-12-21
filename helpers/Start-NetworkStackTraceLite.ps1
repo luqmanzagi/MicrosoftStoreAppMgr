@@ -21,12 +21,12 @@
 # In-progress traces go to %TEMP%. That script deletes them after wpr -stop.
 
 # Start-StackTrace.ps1
-# Record process, parent, and call stacks for Network (TCP/UDP) and/or Registry (Read/Write)
-# using Windows Performance Recorder (wpr.exe).
+# Record process, parent, and call stacks for Network (TCP/UDP) and/or Registry
+# (value reads and writes) using Windows Performance Recorder (wpr.exe).
 #
 # Usage:
 #   .\Start-StackTrace.ps1                  # Both Network and Registry in one trace (default)
-#   .\Start-StackTrace.ps1 -Mode Registry   # Registry read/write only
+#   .\Start-StackTrace.ps1 -Mode Registry   # Registry reads and writes only
 #   .\Start-StackTrace.ps1 -Mode Network   # Network only
 
 #Requires -RunAsAdministrator
@@ -34,7 +34,7 @@
 param(
     [string]$OutputDirectory,
     [ValidateSet('Network', 'Registry', 'Combined')]
-    [string]$Mode = 'Combined'
+    [string]$Mode = 'Network'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -79,7 +79,7 @@ $profileXml = @'
     </EventCollector>
     <EventCollector Id="EventCollector_RegistryTrace" Name="RegistryTraceCollector">
       <BufferSize Value="1024" />
-      <Buffers Value="256" />
+      <Buffers Value="128" />
     </EventCollector>
 
     <!-- System Provider (Shared by both profiles for PID, Parent PID, CommandLine, and DLL resolution) -->
@@ -108,12 +108,16 @@ $profileXml = @'
       </EventFilters>
     </EventProvider>
 
-    <!-- Registry Provider (Real-Time Read/Write Tracing with Call Stacks) -->
-    <EventProvider Id="EventProvider_Registry" Name="Microsoft-Windows-Kernel-Registry" Level="5" NonPagedMemory="true" Stack="true">
-      <!-- Captures OpenKey, CreateKey, QueryValue (Reads), SetValue (Writes), DeleteKey, DeleteValue -->
-      <Keywords>
-        <Keyword Value="0x0000000000007F00" />
+    <EventProvider Id="EventProvider_Registry" Name="Microsoft-Windows-Kernel-Registry" Level="5" NonPagedMemory="true" Stack="false">
+      <!-- Captures QueryValueKey, EnumerateValueKey, and QueryMultipleValueKey -->
+    <Keywords>
+        <Keyword Value="0x3430" />
       </Keywords>
+      <StackFilters FilterIn="true">
+        <EventId Value="7" />   <!-- QueryValueKey (confirmed in your output) -->
+        <EventId Value="9" />   <!-- EnumerateValueKey -->
+        <EventId Value="10" />  <!-- QueryMultipleValueKey -->
+      </StackFilters>
     </EventProvider>
 
     <!-- Profile 1: Network Caller Stacks -->
@@ -136,8 +140,8 @@ $profileXml = @'
       </TraceMergeProperties>
     </Profile>
 
-    <!-- Profile 2: Real-Time Registry Read/Write Trace -->
-    <Profile Id="RegistryTrace.Verbose.File" Name="RegistryTrace" Description="Real-time registry read/write operations and caller stacks" LoggingMode="File" DetailLevel="Verbose">
+    <!-- Profile 2: Registry value reads and writes -->
+    <Profile Id="RegistryTrace.Verbose.File" Name="RegistryTrace" Description="Registry value reads and writes and their caller stacks" LoggingMode="File" DetailLevel="Verbose">
       <Collectors>
         <SystemCollectorId Value="SystemCollector_Shared">
           <SystemProviderId Value="SystemProvider_Base" />
