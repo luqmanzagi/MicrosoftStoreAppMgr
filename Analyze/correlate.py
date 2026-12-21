@@ -67,6 +67,23 @@ STACK_EVENTS = {
     1002: 0, 1033: 1, 1300: 2, 1017: 3, 1031: 4,
     1007: 0, 1013: 0, 1018: 1, 1021: 1,
 }
+# Microsoft-Windows-Kernel-Registry opcode names, keyed by Event ID.
+# Event ID 7 is QueryValueKey. The System header opcode for that event is 38.
+REG_OPCODE = {
+    1: "CreateKey",
+    2: "OpenKey",
+    3: "DeleteKey",
+    4: "QueryKey",
+    5: "SetValueKey",
+    6: "DeleteValueKey",
+    7: "QueryValueKey",
+    8: "EnumerateKey",
+    9: "EnumerateValueKey",
+    10: "QueryMultipleValueKey",
+    11: "SetInformationKey",
+    12: "FlushKey",
+    13: "CloseKey",
+}
 
 # High-value Windows fingerprinting / tracking registry paths & value names.
 # Suffixes must end the key. Parts match anywhere in it.
@@ -613,11 +630,18 @@ def correlate_registry(etl, matched_flows, basic_info=None):
             text = decoded.strip()
             candidates = [text] if len(text) >= 8 and not text.isdigit() else []
 
+        raw_opcode = (ev.get("opcode") or "").strip()
+        if raw_opcode and not raw_opcode.isdigit():
+            opcode = raw_opcode
+        else:
+            opcode = REG_OPCODE.get(ev.get("eid"), raw_opcode)
         row = {
             **info,
             "process": process_name,
             "service": service_name(command),
             "op": op,
+            "opcode": opcode,
+            "t": when,
             "key": short_key,
             "value": val_name,
             "decoded": decoded,
@@ -638,10 +662,14 @@ def correlate_registry(etl, matched_flows, basic_info=None):
                     )
                 leaks_by_value[cand_l] = matches
             for flow in matches:
-                leak_key = (short_key, val_name, candidate, flow["host"])
+                leak_key = (short_key, val_name, candidate, flow["host"], opcode or op)
                 if leak_key not in seen_leaks:
                     seen_leaks.add(leak_key)
+                    sock = flow.get("sock") or (None, None)
                     leaked_values.append({
+                        "t": when,
+                        "opcode": opcode,
+                        "op": op,
                         "key": short_key,
                         "value": val_name,
                         "data": candidate,
@@ -650,6 +678,10 @@ def correlate_registry(etl, matched_flows, basic_info=None):
                         "flow_process": flow["process"],
                         "flow_host": flow["host"],
                         "flow_path": flow["path"],
+                        "destination": flow["host"],
+                        "destination_ip": sock[0] or "",
+                        "destination_port": sock[1] or "",
+                        "destination_kind": flow.get("destination_kind") or "",
                     })
 
     return processed, leaked_values
@@ -722,6 +754,7 @@ def correlate(flows, etl):
                 "qtype": flow.get("qtype") or "",
                 "body": flow.get("body") or "",
                 "referer": flow.get("referer") or "",
+                "sock": sock,
                 "destination_kind": destination_kind(
                     exe, process_name, host, info["webview_host"], command
                 ),
@@ -831,12 +864,26 @@ def render_report(flow_path, etl_path, etl, matched, unmatched, reg_rows=None, r
         lines.append("")
         lines.append("CONFIRMED REGISTRY-TO-NETWORK LEAKS")
         for leak in reg_leaks:
+            opcode = leak.get("opcode") or leak.get("op") or ""
+            when = leak.get("t") or ""
+            prefix = "  ".join(part for part in (when, opcode) if part)
+            shown = f"{prefix}  {leak['key']}" if prefix else leak["key"]
             lines.append(
-                f"  [!] {leak['key']} [{leak['value']}] = {leak['data']}"
+                f"  [!] {shown} [{leak['value']}] = {leak['data']}"
             )
+            dest = leak.get("destination") or leak.get("flow_host") or ""
+            path = leak.get("flow_path") or ""
+            kind = leak.get("destination_kind") or ""
+            ip = leak.get("destination_ip") or ""
+            port = leak.get("destination_port") or ""
+            where = dest + path
+            if ip:
+                where += f" [{ip}{':' + str(port) if port else ''}]"
+            if kind:
+                where += f" ({kind})"
             lines.append(
                 f"      Read/written by {leak['reg_process']} (caller {leak['reg_caller']}) "
-                f"-> Exfiltrated by {leak['flow_process']} to {leak['flow_host']}{leak['flow_path']}"
+                f"-> Exfiltrated by {leak['flow_process']} to {where}"
             )
 
     # Grouped Registry Operations
