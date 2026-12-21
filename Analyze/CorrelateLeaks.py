@@ -40,7 +40,7 @@ DEFAULT_PROCMON = ROOT / "helpers" / "procmonc64.exe"
 DEFAULT_OUT = Path(__file__).resolve().parent / "leaks_procmon.parquet"
 CLOCK_SKEW_SEC = 1.0
 COLUMNS = [
-    "applicationName", "host", "library", "destination", "where", "leaks",
+    "applicationName", "host", "library", "destination", "where", "leaks", "variable",
     "requestTime", "procmonProcess", "procmonPid", "procmonPath",
     "procmonTime", "procmonData", "sameProcess",
 ]
@@ -196,7 +196,7 @@ def leak_rows(mitm_path, etl_path, basic_info_path):
         host = flow.get("host") or flow.get("sni") or ""
         destination = destination_of(flow)
         request_time = unix_to_utc(flow.get("ts"))
-        for leak, where in hits:
+        for leak, where, variable in hits:
             rows.append({
                 "applicationName": application,
                 "host": host,
@@ -204,6 +204,7 @@ def leak_rows(mitm_path, etl_path, basic_info_path):
                 "destination": destination,
                 "where": where,
                 "leaks": leak,
+                "variable": variable,
                 "requestTime": request_time,
             })
     return rows
@@ -240,6 +241,7 @@ def correlate(mitm_path, etl_path, pml_path, basic_info_path, procmon_exe):
             "destination": row["destination"],
             "where": row["where"],
             "leaks": row["leaks"],
+            "variable": row["variable"],
             "requestTime": format_utc(row["requestTime"]),
             "procmonProcess": "",
             "procmonPid": pd.NA,

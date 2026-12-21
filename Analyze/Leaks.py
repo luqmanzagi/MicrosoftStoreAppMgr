@@ -73,9 +73,9 @@ IDENTIFYING_KEYS = {
 HARDWARE_NAME_KEYS = {"name", "model", "product"}
 HARDWARE_NAME_PATHS = (
     "bios", "system", "system_product", "cpu", "disks", "displays",
-    "network_adapters", "motherboard",
+    "network_adapters", "motherboard", "pnp"
 )
-COLUMNS = ["applicationName", "host", "library", "destination", "where", "leaks"]
+COLUMNS = ["applicationName", "host", "library", "destination", "where", "leaks", "variable"]
 
 
 def etl_source(path):
@@ -98,6 +98,11 @@ def walk_items(obj, key="", path=""):
             yield from walk_items(value, key, path)
     else:
         yield key, path, obj
+
+
+def variable_label(path):
+    parts = path.rsplit(".", 2)
+    return "/".join(parts[-2:])
 
 
 def keep_secret(value):
@@ -166,22 +171,23 @@ def load_secrets(path):
         info = json.load(handle)
     secrets = []
     seen = set()
-    for key, path, value in walk_items(info):
-        if not identifying_item(key, path, value):
+    for variable, path, value in walk_items(info):
+        if not identifying_item(variable, path, value):
             continue
+        variable = variable_label(path)
         canonical = str(value).strip()
-        key = canonical.lower()
-        if key in seen:
+        canonical_key = canonical.lower()
+        if canonical_key in seen:
             continue
-        seen.add(key)
-        secrets.append((canonical, secret_forms(canonical)))
+        seen.add(canonical_key)
+        secrets.append((canonical, secret_forms(canonical), variable))
         # Motherboard serial is stored as /service-tag/board-serial/.
         if canonical.startswith("/") and canonical.endswith("/") and canonical.count("/") >= 2:
             for part in canonical.strip("/").split("/"):
                 part = part.strip()
                 if keep_secret(part) and part.lower() not in seen:
                     seen.add(part.lower())
-                    secrets.append((part, secret_forms(part)))
+                    secrets.append((part, secret_forms(part), variable))
     secrets.sort(key=lambda item: -len(item[0]))
     return secrets
 
@@ -223,7 +229,7 @@ def find_leaks(flow, secrets):
     }
     hits = []
     seen = set()
-    for canonical, forms in secrets:
+    for canonical, forms, variable in secrets:
         for field_name in fields:
             haystacks = (fields[field_name], raw_fields[field_name])
             matched = any(
@@ -234,7 +240,7 @@ def find_leaks(flow, secrets):
             key = (canonical, field_name)
             if matched and key not in seen:
                 seen.add(key)
-                hits.append((canonical, field_name))
+                hits.append((canonical, field_name, variable))
     return hits
 
 
@@ -339,7 +345,7 @@ def analyze(mitm_path, etl_path, basic_info_path):
         application, library = attribute_flow(flow, etl, by_tuple, by_remote)
         host = flow.get("host") or flow.get("sni") or ""
         destination = destination_of(flow)
-        for leak, where in hits:
+        for leak, where, variable in hits:
             rows.append({
                 "applicationName": application,
                 "host": host,
@@ -347,6 +353,7 @@ def analyze(mitm_path, etl_path, basic_info_path):
                 "destination": destination,
                 "where": where,
                 "leaks": leak,
+                "variable": variable,
             })
     return pd.DataFrame(rows, columns=COLUMNS)
 
