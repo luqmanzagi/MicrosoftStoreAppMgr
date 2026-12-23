@@ -102,8 +102,24 @@ def _join_reg_path(base_path, relative_name):
     return f"{base_path.rstrip(chr(92))}\\{rel}"
 
 
+def xml_path_for(etl_path):
+    """XML path for an ETL: sibling xml folder when the ETL lives in etl/."""
+    etl_path = os.fspath(etl_path)
+    directory, filename = os.path.split(etl_path)
+    stem = os.path.splitext(filename)[0]
+    parent, folder = os.path.split(directory)
+    if folder.lower() == "etl":
+        xml_dir = os.path.join(parent, "xml") if parent else "xml"
+    else:
+        xml_dir = os.path.join(directory, "xml") if directory else "xml"
+    return os.path.join(xml_dir, stem + ".xml")
+
+
 def _convert_etl(etl_path, xml_path):
     print("Converting ETL with tracerpt...", file=sys.stderr, flush=True)
+    xml_dir = os.path.dirname(xml_path)
+    if xml_dir:
+        os.makedirs(xml_dir, exist_ok=True)
     try:
         completed = subprocess.run(
             ["tracerpt", "-l", etl_path, "-o", xml_path, "-of", "XML", "-y"],
@@ -127,15 +143,15 @@ def _convert_etl(etl_path, xml_path):
 def read_etl(etl_path):
     """Read an ETL or tracerpt-exported XML file.
 
-    An .etl is converted with tracerpt and the XML is kept beside it,
-    with the same name and a .xml suffix. A later call on that XML skips
-    tracerpt.
+    An .etl is converted with tracerpt and the XML is kept in the xml
+    folder, with the same name and a .xml suffix. A later call on that
+    XML skips tracerpt.
     """
     etl_path = os.fspath(etl_path)
     if os.path.splitext(etl_path)[1].lower() == ".xml":
         return _parse_xml(etl_path)
 
-    xml_path = os.path.splitext(etl_path)[0] + ".xml"
+    xml_path = xml_path_for(etl_path)
     _convert_etl(etl_path, xml_path)
     print(f"Wrote {xml_path}", file=sys.stderr, flush=True)
     return _parse_xml(xml_path)

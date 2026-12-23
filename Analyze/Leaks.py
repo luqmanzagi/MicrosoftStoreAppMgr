@@ -28,7 +28,7 @@ from correlate import (
     caller_frames,
     _label,
 )
-from read_etl import read_etl
+from read_etl import read_etl, xml_path_for
 from read_flows import read_flows
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -70,6 +70,13 @@ IDENTIFYING_KEYS = {
     "baseboard_product", "processor_name_string", "pnp_device_id",
     "feature_set",
 }
+RESOLUTION_SEP_RE = re.compile(r"(?<!\d)(\d+)\s*[xX*×]\s*(\d+)(?!\d)")
+WIDTH_KEY_RE = re.compile(
+    r'(?i)(?<![A-Za-z])(?:screen[_\s-]?)?width["\']?\s*[:=]\s*["\']?(\d+)'
+)
+HEIGHT_KEY_RE = re.compile(
+    r'(?i)(?<![A-Za-z])(?:screen[_\s-]?)?height["\']?\s*[:=]\s*["\']?(\d+)'
+)
 HARDWARE_NAME_KEYS = {"name", "model", "product"}
 HARDWARE_NAME_PATHS = (
     "bios", "system", "system_product", "cpu", "disks", "displays",
@@ -82,9 +89,12 @@ def etl_source(path):
     path = Path(path)
     if path.suffix.lower() == ".xml":
         return path
-    xml_path = path.with_suffix(".xml")
+    xml_path = Path(xml_path_for(path))
     if xml_path.is_file():
         return xml_path
+    old_xml = path.with_suffix(".xml")
+    if old_xml.is_file():
+        return old_xml
     return path
 
 
@@ -188,8 +198,35 @@ def load_secrets(path):
                 if keep_secret(part) and part.lower() not in seen:
                     seen.add(part.lower())
                     secrets.append((part, secret_forms(part), variable))
+    for width, height in _resolution_sizes(info):
+        canonical = f"{width}x{height}"
+        if canonical.lower() not in seen:
+            seen.add(canonical.lower())
+            secrets.append((canonical, [canonical], "resolution"))
     secrets.sort(key=lambda item: -len(item[0]))
     return secrets
+
+
+def _resolution_sizes(info):
+    """Yield unique monitor and desktop sizes from basic_info.json."""
+    sizes = []
+    seen = set()
+
+    def add(width, height):
+        if not isinstance(width, (int, float)) or not isinstance(height, (int, float)):
+            return
+        width, height = int(width), int(height)
+        if width <= 0 or height <= 0 or (width, height) in seen:
+            return
+        seen.add((width, height))
+        sizes.append((width, height))
+
+    for monitor in info.get("monitors") or []:
+        if isinstance(monitor, dict):
+            add(monitor.get("width"), monitor.get("height"))
+    add(info.get("desktop_width"), info.get("desktop_height"))
+    add(info.get("monitor_width"), info.get("monitor_height"))
+    return sizes
 
 
 def decode_field(value):
@@ -212,6 +249,20 @@ def field_hit(haystack, form):
     return form.lower() in haystack.lower()
 
 
+def resolution_hit(haystack, width, height):
+    """Match a monitor size written as 1920x1080, 1920*1080, or width/height fields."""
+    if not haystack:
+        return False
+    width = int(width)
+    height = int(height)
+    for match in RESOLUTION_SEP_RE.finditer(haystack):
+        if int(match.group(1)) == width and int(match.group(2)) == height:
+            return True
+    widths = {int(match.group(1)) for match in WIDTH_KEY_RE.finditer(haystack)}
+    heights = {int(match.group(1)) for match in HEIGHT_KEY_RE.finditer(haystack)}
+    return width in widths and height in heights
+
+
 def find_leaks(flow, secrets):
     path = flow.get("path") or ""
     query = path.partition("?")[2]
@@ -230,13 +281,24 @@ def find_leaks(flow, secrets):
     hits = []
     seen = set()
     for canonical, forms, variable in secrets:
+        resolution = None
+        if variable == "resolution":
+            parts = canonical.lower().split("x")
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                resolution = (int(parts[0]), int(parts[1]))
         for field_name in fields:
             haystacks = (fields[field_name], raw_fields[field_name])
-            matched = any(
-                field_hit(haystack, form)
-                for form in forms
-                for haystack in haystacks
-            )
+            if resolution:
+                matched = any(
+                    resolution_hit(haystack, resolution[0], resolution[1])
+                    for haystack in haystacks
+                )
+            else:
+                matched = any(
+                    field_hit(haystack, form)
+                    for form in forms
+                    for haystack in haystacks
+                )
             key = (canonical, field_name)
             if matched and key not in seen:
                 seen.add(key)
