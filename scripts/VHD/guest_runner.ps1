@@ -253,6 +253,201 @@ function Reset-ScreenRecorder {
     Copy-ScreenRecLog -Stem $stem
 }
 
+function Get-MappedAppxPackage($MappedApp) {
+    if (-not $MappedApp -or -not $MappedApp.PackageId) { return $null }
+    if ($MappedApp.AppType -notin @('MSIX', 'DesktopBridge', 'PWA')) { return $null }
+    return Get-AppxPackage -ErrorAction SilentlyContinue |
+        Where-Object { $_.PackageFullName -eq $MappedApp.PackageId } |
+        Select-Object -First 1
+}
+
+function Get-AppxStartAppId($MappedApp) {
+    $pkg = Get-MappedAppxPackage $MappedApp
+    if (-not $pkg) { return $null }
+    $manifestPath = Join-Path $pkg.InstallLocation 'AppxManifest.xml'
+    if (-not (Test-Path -LiteralPath $manifestPath)) { return $null }
+    try {
+        [xml]$manifest = Get-Content -LiteralPath $manifestPath -Raw
+        $appId = [string](@($manifest.Package.Applications.Application)[0].Id)
+        if ($appId) { return "$($pkg.PackageFamilyName)!$appId" }
+    } catch {
+        Warn "Could not read Appx AppID: $($_.Exception.Message)"
+    }
+    return $null
+}
+
+function Get-MappedExePath($MappedApp) {
+    if (-not $MappedApp) { return $null }
+
+    if ($MappedApp.AppType -in @('Win32', 'Squirrel') -and $MappedApp.PackageId) {
+        $win32 = @(Get-Win32Apps | Where-Object { $_.PSChildName -eq $MappedApp.PackageId }) | Select-Object -First 1
+        if ($win32) {
+            $preferred = [string]$MappedApp.InstalledName
+            if (-not $preferred) { $preferred = [string]$win32.DisplayName }
+            $resolved = Resolve-Win32Executables -Win32App $win32 -PreferredName $preferred
+            if ($resolved.PrimaryExePath -and (Test-Path -LiteralPath $resolved.PrimaryExePath)) {
+                return $resolved.PrimaryExePath
+            }
+        }
+    }
+
+    if ($MappedApp.AppType -eq 'Portable' -and $MappedApp.PackageId -and $MappedApp.PrimaryProcess) {
+        $folder = Join-Path (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages') $MappedApp.PackageId
+        $exe = Join-Path $folder $MappedApp.PrimaryProcess
+        if (Test-Path -LiteralPath $exe) { return $exe }
+        $found = Get-ChildItem -LiteralPath $folder -Filter $MappedApp.PrimaryProcess -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($found) { return $found.FullName }
+    }
+
+    return $null
+}
+
+function Get-StartMenuShortcuts {
+    return @(Get-ChildItem -Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\*.lnk", "$env:AppData\Microsoft\Windows\Start Menu\Programs\*.lnk" -Recurse -ErrorAction SilentlyContinue)
+}
+
+function Test-IsLaunchHelperName([string]$Name) {
+    return [bool]($Name -match '(?i)uninstall|unins|readme|release notes')
+}
+
+function Get-LaunchNameScore {
+    param(
+        [string]$Candidate,
+        $MappedApp,
+        [string]$PreferredName
+    )
+
+    $best = 0
+    $needles = @($PreferredName)
+    if ($MappedApp) { $needles += [string]$MappedApp.InstalledName }
+    foreach ($needle in $needles) {
+        if (-not $needle) { continue }
+        $score = Get-NameMatchScore $Candidate $needle
+        if ($score -gt $best) { $best = $score }
+    }
+    return $best
+}
+
+function Select-BestNamedMatch {
+    param(
+        $Items,
+        [scriptblock]$GetName,
+        $MappedApp,
+        [string]$PreferredName
+    )
+
+    $best = $null
+    $bestScore = 0
+    foreach ($item in @($Items | Where-Object { $_ })) {
+        $name = [string](& $GetName $item)
+        if (-not $name -or (Test-IsLaunchHelperName $name)) { continue }
+        $score = Get-LaunchNameScore -Candidate $name -MappedApp $MappedApp -PreferredName $PreferredName
+        if ($score -gt $bestScore) {
+            $bestScore = $score
+            $best = $item
+        }
+    }
+    if ($bestScore -le 0) { return $null }
+    return [PSCustomObject]@{ Item = $best; Score = $bestScore }
+}
+
+function Select-NewShortcut {
+    param(
+        $Before,
+        $After,
+        $MappedApp,
+        [string]$PreferredName
+    )
+
+    $beforePaths = @($Before | ForEach-Object { $_.FullName })
+    $newShortcuts = @($After | Where-Object { $_.FullName -and ($beforePaths -notcontains $_.FullName) })
+    if ($newShortcuts.Count -eq 0) { return $null }
+    return Select-BestNamedMatch -Items $newShortcuts -GetName { param($item) $item.BaseName } -MappedApp $MappedApp -PreferredName $PreferredName
+}
+
+function Select-NewStartApp {
+    param(
+        $Before,
+        $After,
+        $MappedApp,
+        [string]$PreferredName
+    )
+
+    $beforeIds = @($Before | ForEach-Object { $_.AppID })
+    $newApps = @($After | Where-Object { $_.AppID -and ($beforeIds -notcontains $_.AppID) })
+    if ($newApps.Count -eq 0) { return $null }
+
+    $pkg = Get-MappedAppxPackage $MappedApp
+    if ($pkg) {
+        $familyHits = @($newApps | Where-Object { $_.AppID -like "$($pkg.PackageFamilyName)!*" })
+        if ($familyHits.Count -gt 0) {
+            return [PSCustomObject]@{ Item = $familyHits[0]; Score = 100 }
+        }
+    }
+
+    return Select-BestNamedMatch -Items $newApps -GetName { param($item) $item.Name } -MappedApp $MappedApp -PreferredName $PreferredName
+}
+
+function Start-MappedApp {
+    param(
+        $MappedApp,
+        $BeforeStartApps,
+        $BeforeShortcuts,
+        [string]$PreferredName
+    )
+
+    $afterShortcuts = @(Get-StartMenuShortcuts)
+    $shortcutMatch = Select-NewShortcut -Before $BeforeShortcuts -After $afterShortcuts -MappedApp $MappedApp -PreferredName $PreferredName
+    if ($shortcutMatch) {
+        $shortcut = $shortcutMatch.Item
+        Write-Log "  Launching shortcut '$($shortcut.Name)' (score $($shortcutMatch.Score))"
+        try {
+            Start-Process -FilePath $shortcut.FullName -ErrorAction Stop
+        } catch {
+            Warn "Shortcut launch failed: $($_.Exception.Message)"
+        }
+        return
+    }
+
+    $afterStartApps = @(Get-StartApps -ErrorAction SilentlyContinue)
+    $startMatch = Select-NewStartApp -Before $BeforeStartApps -After $afterStartApps -MappedApp $MappedApp -PreferredName $PreferredName
+    if ($startMatch) {
+        $startApp = $startMatch.Item
+        Write-Log "  Launching Start app '$($startApp.Name)' [$($startApp.AppID)] (score $($startMatch.Score))"
+        try {
+            Start-Process -FilePath explorer.exe -ArgumentList "shell:AppsFolder\$($startApp.AppID)" -ErrorAction Stop
+        } catch {
+            Warn "Start app launch failed: $($_.Exception.Message)"
+        }
+        return
+    }
+
+    $appId = Get-AppxStartAppId $MappedApp
+    if ($appId) {
+        Write-Log "  Launching Appx AppID [$appId]"
+        try {
+            Start-Process -FilePath explorer.exe -ArgumentList "shell:AppsFolder\$appId" -ErrorAction Stop
+        } catch {
+            Warn "Appx launch failed: $($_.Exception.Message)"
+        }
+        return
+    }
+
+    $exe = Get-MappedExePath $MappedApp
+    if ($exe) {
+        Write-Log "  Launching executable $exe"
+        try {
+            Start-Process -FilePath $exe -ErrorAction Stop
+        } catch {
+            Warn "Executable launch failed: $($_.Exception.Message)"
+        }
+        return
+    }
+
+    Warn "No Start app or executable found to launch"
+}
+
 $label = if ($pkgName) { "$pkgName [$pkgID]" } else { $pkgID }
 $stem = ($label -replace '[^a-zA-Z0-9]', '_')
 $recOutPath = Join-Path $recDir "$stem.mp4"
@@ -299,8 +494,10 @@ if (Start-MitmCapture -Stem $stem -NetdumpDir $netdumpDir -LogDir $mitmLogDir -I
 }
 Start-ProcmonCapture -OutputFile $pmlFile
 
-$beforeShortcuts = Get-ChildItem -Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\*.lnk", "$env:AppData\Microsoft\Windows\Start Menu\Programs\*.lnk" -Recurse -ErrorAction SilentlyContinue
+$beforeShortcuts = @(Get-StartMenuShortcuts)
+$beforeStartApps = @(Get-StartApps -ErrorAction SilentlyContinue)
 $preInstall = $null
+$mappedApp = $null
 try {
     $preInstall = Get-PreInstallSnapshot
 } catch {
@@ -338,9 +535,7 @@ if ($preInstall) {
     }
 }
 
-$afterShortcuts = Get-ChildItem -Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\*.lnk", "$env:AppData\Microsoft\Windows\Start Menu\Programs\*.lnk" -Recurse -ErrorAction SilentlyContinue
-$newApp = Compare-Object $beforeShortcuts $afterShortcuts -Property FullName | Where-Object SideIndicator -eq "=>" | Select-Object -First 1
-if ($newApp) { Start-Process $newApp.FullName -ErrorAction SilentlyContinue }
+Start-MappedApp -MappedApp $mappedApp -BeforeStartApps $beforeStartApps -BeforeShortcuts $beforeShortcuts -PreferredName $pkgName
 
 Start-Sleep -Seconds 30
 
