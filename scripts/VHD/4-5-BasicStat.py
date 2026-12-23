@@ -2,10 +2,11 @@
 """
 Collect basic system information for Windows machines.
 Includes: username, system name, machine ID, Windows version, laptop brand/series,
-MAC address, private IP, public IP, geolocation (latitude/longitude), hardware
-identifiers (BIOS, CPUID, motherboard, disk/display/network/PnP device names,
-fans, CPU cache, voltage probes, and temperature sensors), and the registry
-device identifiers compared when looking for leaked values.
+MAC address, private IP, public IP, geolocation (latitude/longitude), each
+monitor resolution plus the combined desktop size, hardware identifiers (BIOS, CPUID, motherboard,
+disk/display/network/PnP device names, fans, CPU cache, voltage probes, and
+temperature sensors), and the registry device identifiers compared when looking
+for leaked values.
 """
 
 import json
@@ -944,6 +945,123 @@ if (-not $sqmUser) { $sqmUser = RegText 'HKCU:\Software\Microsoft\SQMClient' 'SQ
     return data
 
 
+def _set_dpi_aware() -> None:
+    """Use physical pixels instead of the scaled logical size."""
+    try:
+        import ctypes
+
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def get_monitor_resolution() -> Dict:
+    """Get every monitor and the combined desktop size in physical pixels."""
+    monitors = []
+    desktop_width = None
+    desktop_height = None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        _set_dpi_aware()
+        user32 = ctypes.windll.user32
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", wintypes.LONG),
+                ("top", wintypes.LONG),
+                ("right", wintypes.LONG),
+                ("bottom", wintypes.LONG),
+            ]
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", RECT),
+                ("rcWork", RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        collected = []
+
+        def _on_monitor(hmon, _hdc, _lprect, _lparam):
+            info = MONITORINFO()
+            info.cbSize = ctypes.sizeof(MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                rect = info.rcMonitor
+                width = int(rect.right - rect.left)
+                height = int(rect.bottom - rect.top)
+                if width > 0 and height > 0:
+                    collected.append({
+                        "width": width,
+                        "height": height,
+                        "primary": bool(info.dwFlags & 1),
+                    })
+            return 1
+
+        callback = ctypes.WINFUNCTYPE(
+            ctypes.c_int,
+            wintypes.HMONITOR,
+            wintypes.HDC,
+            ctypes.POINTER(RECT),
+            wintypes.LPARAM,
+        )
+        user32.EnumDisplayMonitors(0, 0, callback(_on_monitor), 0)
+        collected.sort(key=lambda item: (not item["primary"], item["width"], item["height"]))
+        monitors = collected
+        desktop_width = int(user32.GetSystemMetrics(78)) or None  # SM_CXVIRTUALSCREEN
+        desktop_height = int(user32.GetSystemMetrics(79)) or None  # SM_CYVIRTUALSCREEN
+    except Exception:
+        monitors = []
+
+    if not monitors:
+        try:
+            result = subprocess.run(
+                [
+                    "wmic",
+                    "path",
+                    "Win32_VideoController",
+                    "get",
+                    "CurrentHorizontalResolution,CurrentVerticalResolution",
+                    "/format:list",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if result.returncode == 0:
+                width = None
+                height = None
+                for line in result.stdout.split("\n"):
+                    if line.startswith("CurrentHorizontalResolution="):
+                        value = line.split("=", 1)[1].strip()
+                        if value.isdigit():
+                            width = int(value)
+                    elif line.startswith("CurrentVerticalResolution="):
+                        value = line.split("=", 1)[1].strip()
+                        if value.isdigit():
+                            height = int(value)
+                if width and height:
+                    monitors = [{"width": width, "height": height, "primary": True}]
+        except (subprocess.TimeoutExpired, subprocess.SubprocessError, FileNotFoundError):
+            pass
+
+    primary = next((item for item in monitors if item.get("primary")), None)
+    if primary is None and monitors:
+        primary = monitors[0]
+    return {
+        "width": None if primary is None else primary["width"],
+        "height": None if primary is None else primary["height"],
+        "monitors": monitors,
+        "desktop_width": desktop_width,
+        "desktop_height": desktop_height,
+    }
+
+
 def get_basic_stats() -> Dict:
     """Collect all basic system information."""
     print("Collecting system information...")
@@ -977,6 +1095,9 @@ def get_basic_stats() -> Dict:
     # print(f"  Region: {location['regionName']}, City: {location['city']}, ZIP: {location['zip']}")
     # print(f"  ISP: {location['isp']}")
 
+    monitor = get_monitor_resolution()
+    # print(f"  Monitor: {monitor['width']}x{monitor['height']}")
+
     hardware = get_hardware_fingerprint()
     registry_identifiers = get_registry_identifiers()
     
@@ -996,6 +1117,11 @@ def get_basic_stats() -> Dict:
         "city": location["city"],
         "zip": location["zip"],
         "isp": location["isp"],
+        "monitor_width": monitor["width"],
+        "monitor_height": monitor["height"],
+        "monitors": monitor["monitors"],
+        "desktop_width": monitor["desktop_width"],
+        "desktop_height": monitor["desktop_height"],
         "hardware": hardware,
         "registry_identifiers": registry_identifiers,
     }
