@@ -25,18 +25,55 @@ function Get-WinGetPortableFolders {
     return @()
 }
 
+function Test-IsHelperExeName {
+    param([string]$Name)
+
+    if (-not $Name) { return $true }
+    $leaf = [System.IO.Path]::GetFileName($Name)
+    return [bool]($leaf -match "^unins|Update\.exe|Squirrel|Crashpad|createdump|elevate|vc_redist|dotnet")
+}
+
 function Get-FilteredExecutables {
     param([string]$SearchDir)
 
     if (-not $SearchDir -or -not (Test-Path $SearchDir)) { return @() }
 
     return @(Get-ChildItem -Path $SearchDir -Filter "*.exe" -Recurse -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notmatch "^unins|Update\.exe|Squirrel|Crashpad|createdump|elevate|vc_redist|dotnet" } |
+        Where-Object { -not (Test-IsHelperExeName $_.Name) } |
         Sort-Object Length -Descending)
 }
 
+function Select-PrimaryExeByName {
+    param(
+        $ExeFiles,
+        [string[]]$Names
+    )
+
+    $list = @($ExeFiles | Where-Object { $_ })
+    if ($list.Count -eq 0) { return $null }
+
+    $needles = @($Names | Where-Object { $_ } | Select-Object -Unique)
+    $best = $null
+    $bestScore = 0
+    foreach ($exe in $list) {
+        $base = [System.IO.Path]::GetFileNameWithoutExtension($exe.Name)
+        foreach ($needle in $needles) {
+            $score = Get-NameMatchScore $base $needle
+            if ($score -gt $bestScore) {
+                $bestScore = $score
+                $best = $exe
+            }
+        }
+    }
+    if ($bestScore -gt 0) { return $best.FullName }
+    return $list[0].FullName
+}
+
 function Resolve-Win32Executables {
-    param([PSCustomObject]$Win32App)
+    param(
+        [PSCustomObject]$Win32App,
+        [string]$PreferredName
+    )
 
     $PrimaryExe = $null
     $SearchDir  = $null
@@ -46,7 +83,7 @@ function Resolve-Win32Executables {
         $CleanIcon = ($Win32App.DisplayIcon -split ',')[0].Trim('"').Trim()
         if ($CleanIcon -like "*.exe" -and (Test-Path $CleanIcon)) {
             $SearchDir = Split-Path $CleanIcon -Parent
-            if ($CleanIcon -notmatch "^unins|Update\.exe|Squirrel") {
+            if (-not (Test-IsHelperExeName $CleanIcon)) {
                 $PrimaryExe = $CleanIcon
             }
         }
@@ -64,7 +101,10 @@ function Resolve-Win32Executables {
 
     $AllExeFiles = Get-FilteredExecutables -SearchDir $SearchDir
     if (-not $PrimaryExe -and $AllExeFiles) {
-        $PrimaryExe = $AllExeFiles[0].FullName
+        $PrimaryExe = Select-PrimaryExeByName -ExeFiles $AllExeFiles -Names @(
+            $PreferredName,
+            [string]$Win32App.DisplayName
+        )
     }
 
     return [PSCustomObject]@{
@@ -298,7 +338,10 @@ function Get-AppxInstalledAppData {
 }
 
 function Get-Win32InstalledAppData {
-    param($NewWin32)
+    param(
+        $NewWin32,
+        [string]$PreferredName
+    )
 
     $IsSquirrel    = ($NewWin32.UninstallString -match "Update\.exe") -or ($NewWin32.PSPath -match "HKEY_CURRENT_USER")
     $AppType       = if ($IsSquirrel) { "Squirrel" } else { "Win32" }
@@ -307,7 +350,7 @@ function Get-Win32InstalledAppData {
     $PrimaryProcess = ""
     $AllProcesses   = @()
 
-    $Resolved = Resolve-Win32Executables -Win32App $NewWin32
+    $Resolved = Resolve-Win32Executables -Win32App $NewWin32 -PreferredName $PreferredName
     if ($Resolved.PrimaryExePath) {
         $PrimaryProcess = [System.IO.Path]::GetFileName($Resolved.PrimaryExePath)
         $AllProcesses   = $Resolved.AllExeNames
@@ -437,7 +480,7 @@ function Get-InstalledAppData {
 
     $candidates = @($mappedAppx)
     foreach ($app in $win32Apps) {
-        $mappedWin32 = Get-Win32InstalledAppData -NewWin32 $app
+        $mappedWin32 = Get-Win32InstalledAppData -NewWin32 $app -PreferredName $preferredName
         $duplicate = $false
         foreach ($appxMapped in $mappedAppx) {
             if (Test-SameMappedProduct $mappedWin32 $appxMapped) { $duplicate = $true; break }
