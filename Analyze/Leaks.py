@@ -39,7 +39,7 @@ DEFAULT_OUT = Path(__file__).resolve().parent / "leaks.parquet"
 
 SKIP_VALUES = {
     "unknown", "true", "false", "none", "null", "microsoft", "intel",
-    "dell inc.", "dell, inc.", "scsi", "ok", "system", "windows",
+    "scsi", "ok", "system", "windows",
     "genuineintel", "intel corporation", "intel(r) corporation",
     "intel® corporation", "(standard disk drives)",
     "(standard system devices)", "(standard display types)",
@@ -47,6 +47,7 @@ SKIP_VALUES = {
     "(generic usb audio)", "ethernet 802.3", "fixed hard disk media",
     "cooling device", "numeric sensor", "x64-based pc",
     "microsoft corporation",
+    # "dell inc.", "dell, inc.",
 }
 MAC_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
 GUID_RE = re.compile(
@@ -58,7 +59,7 @@ GENERIC_PNP_RE = re.compile(
 )
 # Keys whose values can identify this experiment PC if they leave in a request.
 IDENTIFYING_KEYS = {
-    "username", "system_name", "machine_id", "windows_version",
+    "username", "system_name", "machine_id", "windows_version", "password"
     "mac_address", "private_ip", "public_ip",
     "latitude", "longitude", "regionname", "city", "zip", "isp",
     "serial_number", "identifying_number", "uuid", "processor_id",
@@ -68,7 +69,7 @@ IDENTIFYING_KEYS = {
     "system_bios_version", "sus_client_id", "sqm_user",
     "system_product_name", "system_family", "system_sku",
     "baseboard_product", "processor_name_string", "pnp_device_id",
-    "feature_set",
+    "feature_set", "os_version"
 }
 RESOLUTION_SEP_RE = re.compile(r"(?<!\d)(\d+)\s*[xX*×]\s*(\d+)(?!\d)")
 WIDTH_KEY_RE = re.compile(
@@ -82,7 +83,10 @@ HARDWARE_NAME_PATHS = (
     "bios", "system", "system_product", "cpu", "disks", "displays",
     "network_adapters", "motherboard", "pnp"
 )
-COLUMNS = ["applicationName", "host", "library", "destination", "where", "leaks", "variable"]
+COLUMNS = [
+    "applicationName", "host", "library", "destination", "where", "leaks",
+    "detail_leaks", "variable",
+]
 
 
 def etl_source(path):
@@ -263,6 +267,20 @@ def resolution_hit(haystack, width, height):
     return width in widths and height in heights
 
 
+def leak_detail(flow, where):
+    path = flow.get("path") or ""
+    if where == "path":
+        return path.split("?", 1)[0]
+    if where == "query":
+        return path.partition("?")[2]
+    if where == "referrer":
+        return flow.get("referer") or ""
+    if where == "post body":
+        body = flow.get("body") or ""
+        return body if isinstance(body, str) else str(body)
+    return ""
+
+
 def find_leaks(flow, secrets):
     path = flow.get("path") or ""
     query = path.partition("?")[2]
@@ -415,6 +433,7 @@ def analyze(mitm_path, etl_path, basic_info_path):
                 "destination": destination,
                 "where": where,
                 "leaks": leak,
+                "detail_leaks": leak_detail(flow, where),
                 "variable": variable,
             })
     return pd.DataFrame(rows, columns=COLUMNS)

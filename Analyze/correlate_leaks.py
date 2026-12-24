@@ -26,6 +26,7 @@ from Leaks import (
     etl_source,
     field_hit,
     find_leaks,
+    leak_detail,
     load_secrets,
     secret_forms,
 )
@@ -40,7 +41,8 @@ DEFAULT_PROCMON = ROOT / "helpers" / "procmonc64.exe"
 DEFAULT_OUT = Path(__file__).resolve().parent / "leaks_procmon.parquet"
 CLOCK_SKEW_SEC = 1.0
 COLUMNS = [
-    "applicationName", "host", "library", "destination", "where", "leaks", "variable",
+    "applicationName", "host", "library", "destination", "where", "leaks",
+    "detail_leaks", "variable",
     "requestTime", "procmonProcess", "procmonPid", "procmonPath",
     "procmonTime", "procmonData", "sameProcess",
 ]
@@ -95,6 +97,10 @@ def process_matches(application, procmon_name):
     return name in app or app.endswith(name)
 
 
+def procmon_exe_ready(procmon_exe):
+    return bool(procmon_exe) and Path(procmon_exe).is_file()
+
+
 def export_pml(pml_path, procmon_exe, jsonl_path):
     command = [
         str(procmon_exe),
@@ -135,6 +141,70 @@ def read_procmon_values(jsonl_path):
                 "data": data,
             })
     return reads
+
+
+def parser_value_data(details):
+    if not details or "Data" not in details:
+        return ""
+    value = details.get("Data")
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return " ".join(f"{byte:02X}" for byte in value)
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(item) for item in value if item is not None).strip()
+    return str(value).strip()
+
+
+def read_pml_values(pml_path):
+    try:
+        from procmon_parser import ProcmonLogsReader
+    except ImportError as exc:
+        raise RuntimeError(
+            "procmonc64.exe is missing; install procmon-parser to read PML files"
+        ) from exc
+
+    reads = []
+    try:
+        with open(pml_path, "rb") as handle:
+            reader = ProcmonLogsReader(
+                handle,
+                should_get_stacktrace=False,
+                should_get_details=True,
+            )
+            for event in reader:
+                operation = getattr(event.operation, "name", "") or ""
+                if operation != "RegQueryValue":
+                    continue
+                if event.result != 0:
+                    continue
+                data = parser_value_data(event.details)
+                if not data:
+                    continue
+                process = event.process
+                reads.append({
+                    "process": (process.process_name if process else "") or "",
+                    "pid": process.pid if process else None,
+                    "path": event.path or "",
+                    "time": event.date(True),
+                    "data": data,
+                })
+    except RuntimeError:
+        raise
+    except (OSError, NotImplementedError) as exc:
+        raise RuntimeError(f"failed to read PML {pml_path}: {exc}") from exc
+    return reads
+
+
+def load_procmon_reads(pml_path, procmon_exe):
+    if procmon_exe_ready(procmon_exe):
+        with tempfile.TemporaryDirectory() as tmp:
+            jsonl_path = Path(tmp) / "procmon.jsonl"
+            print(f"Exporting PML {pml_path}", file=sys.stderr, flush=True)
+            export_pml(pml_path, procmon_exe, jsonl_path)
+            return read_procmon_values(jsonl_path)
+    print(f"Reading PML {pml_path} with ProcmonLogsReader", file=sys.stderr, flush=True)
+    return read_pml_values(pml_path)
 
 
 def value_matches(data, leak):
@@ -204,6 +274,7 @@ def leak_rows(mitm_path, etl_path, basic_info_path):
                 "destination": destination,
                 "where": where,
                 "leaks": leak,
+                "detail_leaks": leak_detail(flow, where),
                 "variable": variable,
                 "requestTime": request_time,
             })
@@ -222,12 +293,7 @@ def correlate(mitm_path, etl_path, pml_path, basic_info_path, procmon_exe):
         raise RuntimeError(f"Procmon log is missing or empty: {pml_path}")
 
     rows = leak_rows(mitm_path, etl_path, basic_info_path)
-
-    with tempfile.TemporaryDirectory() as tmp:
-        jsonl_path = Path(tmp) / "procmon.jsonl"
-        print(f"Exporting PML {pml_path}", file=sys.stderr, flush=True)
-        export_pml(pml_path, procmon_exe, jsonl_path)
-        reads = read_procmon_values(jsonl_path)
+    reads = load_procmon_reads(pml_path, procmon_exe)
     print(f"Procmon successful value reads: {len(reads)}", file=sys.stderr, flush=True)
 
     out_rows = []
@@ -241,6 +307,7 @@ def correlate(mitm_path, etl_path, pml_path, basic_info_path, procmon_exe):
             "destination": row["destination"],
             "where": row["where"],
             "leaks": row["leaks"],
+            "detail_leaks": row["detail_leaks"],
             "variable": row["variable"],
             "requestTime": format_utc(row["requestTime"]),
             "procmonProcess": "",
